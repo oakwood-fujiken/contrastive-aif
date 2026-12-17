@@ -56,6 +56,10 @@ class ActionModel(nn.Module):
 
 
 class TanhBijector(D.Transform):
+    # Required by torch>=1.8 (also valid on older versions)
+    domain = D.constraints.real
+    codomain = D.constraints.interval(-1.0, 1.0)
+
     def __init__(self):
         super().__init__()
         self.bijective = True

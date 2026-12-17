@@ -59,6 +59,70 @@ minigrid_empty_8x8:
   action_dist: 'one_hot'
   max_episodes: 1000
 
+# ---------------------------------------------------------------------------
+# Exploration-heavy benchmarks (gymnasium-based). Combine with an algo, e.g.
+#   python main.py --suite minigrid --task DoorKey-8x8 --config minigrid_explore --algo contrastive_dreamer
+# ---------------------------------------------------------------------------
+
+# MiniGrid hard-exploration tasks (DoorKey, MultiRoom, KeyCorridor, FourRooms, ObstructedMaze, ...)
+minigrid_explore:
+  n_paths: 50
+  n_steps: 20
+  horizon: 15
+  random_init_episodes: 20
+  expl_amount: 0.3          # epsilon-greedy, linearly decayed to 0 over expl_steps agent steps
+  expl_steps: 200000
+  total_steps: 2e6
+  action_dist: 'one_hot'
+  minigrid_obs: 'partial'   # 'partial' (egocentric 7x7 view, as in the paper) or 'full' (top-down)
+  time_limit: null          # null = the task's own max_steps
+  compress_buffer: True
+  buffer_episodes: 1000
+  buffer_steps: 1e6
+
+# Atari hard-exploration games (montezuma_revenge, pitfall, private_eye, venture, gravitar, solaris, freeway)
+atari_explore:
+  n_epochs: 100
+  n_paths: 50
+  n_steps: 50
+  horizon: 15
+  random_init_episodes: 5
+  expl_amount: 0.1
+  expl_steps: 1000000
+  total_steps: 1e7          # environment frames (action_repeat included)
+  action_dist: 'one_hot'
+  action_repeat: 4
+  sticky_actions: True
+  time_limit: 27000         # agent steps (= 108k frames)
+  compress_buffer: True
+  buffer_episodes: 1000
+  buffer_steps: 5e5         # ~6GB of uint8 64x64 frames
+
+# Crafter (task: 'reward' or 'noreward'); logs achievement success rates and the Crafter score
+crafter_explore:
+  n_paths: 50
+  n_steps: 50
+  horizon: 15
+  random_init_episodes: 5
+  expl_amount: 0.1
+  expl_steps: 200000
+  total_steps: 1e6
+  action_dist: 'one_hot'
+  compress_buffer: True
+  buffer_episodes: 1000
+  buffer_steps: 1e6
+
+# Tiny settings for smoke tests (any suite)
+debug:
+  n_epochs: 2
+  n_paths: 4
+  n_steps: 5
+  horizon: 3
+  random_init_episodes: 2
+  total_steps: 300
+  time_limit: 100
+  buffer_steps: 5000
+
 algos:
   dreamer:
     use_rewards: True

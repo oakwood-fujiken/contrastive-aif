@@ -1,0 +1,8 @@
+# Extra dependencies for the exploration benchmarks (suites: minigrid, atari, crafter).
+# These packages are gymnasium-based and need numpy>=1.21, newer than the numpy==1.18.* pin in
+# requirements.txt: install them in a separate environment, or relax that pin (torch>=1.8 is recommended).
+gymnasium>=0.29
+minigrid>=2.3        # MiniGrid hard-exploration tasks (DoorKey, MultiRoom, KeyCorridor, ...)
+ale-py>=0.9          # Atari, ROMs are bundled from ale-py 0.9 on
+crafter>=1.8
+opencv-python>=4.5

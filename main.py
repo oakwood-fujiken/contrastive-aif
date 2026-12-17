@@ -28,12 +28,12 @@ def visualize_current_obs(obs):
 def save_model(model, save_dir):
     torch.save(model, save_dir)
 
-def collect_random_episode(env, model, preferred_obs, episode_store, returns, free_energies, config):
+def collect_random_episode(env, model, preferred_obs, episode_store, returns, free_energies, config, episode_stats=None):
     with torch.no_grad():
         device = config['device']
         episode = dict(obs=[], act=[], rew=[], free_energy=[], done=[])
         timestep = env.reset()
-        obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+        obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
         episode['obs'].append(obs.cpu())
         prev_state = None
 
@@ -44,11 +44,11 @@ def collect_random_episode(env, model, preferred_obs, episode_store, returns, fr
             action = env.action_space.sample()
 
             timestep, rew, done, info = env.step(action)
-            obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+            obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
             
             rew_tensor = torch.Tensor([rew]).to(device)
             # Minigrid only: to simplify reward prediction, as the agent has no knowledge of time
-            if 'minigrid' in config['suite'] and rew_tensor > 0:
+            if wrappers.binarize_rewards(config['suite']) and rew_tensor > 0:
                 rew_tensor = torch.ones_like(rew_tensor)
             #
             done_tensor = torch.Tensor([done]).to(device)
@@ -64,7 +64,11 @@ def collect_random_episode(env, model, preferred_obs, episode_store, returns, fr
 
             cur_return += rew
             cur_free_energy += free_energy.cpu().numpy()
+            if episode_stats is not None:
+                episode_stats.step(info)
         
+        if episode_stats is not None:
+            episode_stats.end_episode()
         episode_store.add(np.stack(episode['obs'], axis=0), np.stack(episode['act'], axis=0), np.stack(episode['rew'], axis=0), np.stack(episode['free_energy'], axis=0), np.stack(episode['done'], axis=0))
         returns.append(cur_return)
         free_energies.append(cur_free_energy)
@@ -75,7 +79,7 @@ def collect_eval_episode(env, model, preferred_obs, config, policy_lookahead=1):
         device = config['device']
         # Reset
         timestep = env.reset()
-        obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+        obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
         prev_state = None
         cur_return = 0
         cur_free_energy = 0
@@ -96,11 +100,11 @@ def collect_eval_episode(env, model, preferred_obs, config, policy_lookahead=1):
                 action = policy_actions[action_index][policy_step].cpu()
                 
                 timestep, rew, done, info = env.step(action.numpy())
-                obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+                obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
                 
                 rew_tensor = torch.Tensor([rew]).to(device)
                 # Minigrid only: to simplify reward prediction, as the agent has no knowledge of time
-                if 'minigrid' in config['suite'] and rew_tensor > 0:
+                if wrappers.binarize_rewards(config['suite']) and rew_tensor > 0:
                     rew_tensor = torch.ones_like(rew_tensor)
                 #
                 done_tensor = torch.Tensor([done]).to(device)
@@ -115,6 +119,73 @@ def collect_eval_episode(env, model, preferred_obs, config, policy_lookahead=1):
                 if done:
                     break
     return cur_return, cur_free_energy 
+
+
+class EpisodeStats:
+    """Exploration metrics logged on top of returns.
+
+    - MiniGrid: number of distinct cells visited in the episode / overall.
+    - Crafter: achievements unlocked per episode, success rates and the Crafter score.
+    """
+    def __init__(self):
+        self.all_positions = set()
+        self.achievement_counts = dict()
+        self.n_episodes = 0
+        self._reset_episode()
+
+    def _reset_episode(self):
+        self.positions = set()
+        self.last_info = dict()
+
+    def step(self, info):
+        if 'agent_pos' in info:
+            pos = tuple(int(p) for p in info['agent_pos'])
+            self.positions.add(pos)
+            self.all_positions.add(pos)
+        self.last_info = info
+
+    def end_episode(self):
+        """Returns a dict of scalars for the episode that just finished."""
+        self.n_episodes += 1
+        out = dict()
+        if self.positions:
+            out['exploration/visited_cells'] = len(self.positions)
+            out['exploration/visited_cells_total'] = len(self.all_positions)
+        if 'achievements' in self.last_info:
+            unlocked = [k for k, v in self.last_info['achievements'].items() if v > 0]
+            for k in self.last_info['achievements']:
+                self.achievement_counts[k] = self.achievement_counts.get(k, 0) + int(k in unlocked)
+            rates = np.array([v / self.n_episodes for v in self.achievement_counts.values()]) * 100
+            out['crafter/achievements_unlocked'] = len(unlocked)
+            out['crafter/score'] = np.exp(np.mean(np.log(1 + rates))) - 1
+            for k, v in self.achievement_counts.items():
+                out[f'crafter_success_rate/{k}'] = 100 * v / self.n_episodes
+        self._reset_episode()
+        return out
+
+
+def load_preferred_obs(config, env, device):
+    """Returns the preferred observation (goal image) used by active inference, or None."""
+    suite, task = config['suite'], config['task']
+    if config.get('preferred_obs'):
+        image = wrappers.load_preferred_image(config['preferred_obs'])
+        return wrappers.get_scaled_obs(dict(image=image), device, is_minigrid=False)
+    if suite == 'minigrid_pixels':
+        if task == 'empty':
+            preferred_obs = wrappers.get_scaled_obs(dict(image=wrappers.load_array('preferred_states/empty_goal_dir_0.pt')*255), device, is_minigrid=False).permute(2,0,1) 
+            return torch.nn.functional.pad(preferred_obs, (0, 1, 0, 1))
+        raise NotImplementedError('No preferred state defined')
+    if config['use_rewards']:
+        return None
+    if suite == 'minigrid':
+        # Tasks with a green goal tile: the view from the goal is used as preference.
+        image = env.preferred_obs()
+        return wrappers.get_scaled_obs(dict(image=image), device, is_minigrid=False)
+    path = Path('preferred_states') / f'{task}.pt'
+    if suite == 'dmc' and path.exists():
+        return wrappers.get_scaled_obs(dict(image=wrappers.load_array(str(path))), device, is_minigrid=False)
+    raise ValueError(f'No preferred observation available for {suite}/{task}: pass --preferred-obs <image.png|.pt|.npy> '
+                     'or use a reward-based algorithm (dreamer, contrastive_dreamer).')
 
 
 def main(config):   
@@ -138,23 +209,17 @@ def main(config):
     config['device'] = device
 
     # Create env
-    env = wrappers.make_env(suite=config['suite'], task_name=config['task'], grid_size=config['grid_size'])
+    env = wrappers.make_env(suite=config['suite'], task_name=config['task'], grid_size=config['grid_size'],
+                            minigrid_obs=config.get('minigrid_obs', 'partial'), time_limit=config.get('time_limit'),
+                            action_repeat=config.get('action_repeat'), sticky_actions=config.get('sticky_actions', True),
+                            seed=config['seed'])
     config['action_size'] = env.action_space.shape[0]
     action_repeat = env._action_repeat
 
     # Setup model
     model = Agent(device=device, config=config)
     
-    if config['suite'] == 'minigrid_pixels':
-        if config['task'] == 'empty':
-            preferred_obs = wrappers.get_scaled_obs(dict(image=torch.load(f'preferred_states/empty_goal_dir_0.pt')*255), device, is_minigrid=False).permute(2,0,1) 
-            preferred_obs = torch.nn.functional.pad(preferred_obs, (0, 1, 0, 1))
-        else:
-            raise NotImplementedError('No preferred state defined')
-    elif config['use_rewards']:
-        preferred_obs = None 
-    else:
-        preferred_obs = wrappers.get_scaled_obs(dict(image=torch.load(f'preferred_states/{config["task"]}.pt')), device, is_minigrid='minigrid' in config['suite']) 
+    preferred_obs = load_preferred_obs(config, env, device)
 
     policy_lookahead = 1
     expl_amount = config['expl_amount'] 
@@ -162,7 +227,11 @@ def main(config):
     # Setup training
     total_steps = int(config['total_steps'])
     max_episodes = config['max_episodes'] if config['max_episodes'] is not None else int(sys.maxsize)
-    episode_store = utils.EpisodeStore()
+    # New suites store uint8 frames (4x less memory) and may cap the buffer in env steps.
+    episode_store = utils.EpisodeStore(maxlen=int(config.get('buffer_episodes') or 450),
+                                       max_steps=config.get('buffer_steps'),
+                                       compress=config.get('compress_buffer', False))
+    episode_stats = EpisodeStats()
     balance_ends = config['action_dist'] == 'one_hot'
 
     current_step = 0
@@ -175,7 +244,7 @@ def main(config):
     init_returns = []
     init_free_energies = []
     while len(init_returns) < random_init_episodes:
-        collect_random_episode(env, model, preferred_obs, episode_store, init_returns, init_free_energies, config)
+        collect_random_episode(env, model, preferred_obs, episode_store, init_returns, init_free_energies, config, episode_stats)
     print("Random collection completed...", ' Return: ', np.round(np.mean(init_returns), 2))
     writer.add_scalar('environment/return', np.mean(init_returns), global_step=current_step)
     writer.add_scalar('environment/free_energy', np.mean(init_free_energies), global_step=current_step)
@@ -185,7 +254,7 @@ def main(config):
     timestep = env.reset()
     if config['render_every'] > 0 and tot_episodes % config['render_every'] == 0:
         env.render()
-    obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+    obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
     episode['obs'].append(obs.cpu())
     prev_state = None
     cur_return = 0
@@ -234,18 +303,6 @@ def main(config):
                 print('Logging videos')
             for k, v in reconstruction_dict.items():
 
-                if config['suite'] == 'minigrid':
-                    new_tensor = []
-                    for k_group, v_group in enumerate(v):
-                        new_group = []
-                        for k_frame, v_frame in enumerate(v[k_group]):
-                            new_group.append(env._env._env.get_obs_render(
-                                    torch.clamp(v_frame, 0, 5).permute(1,2,0).round().int().numpy(),
-                                    tile_size=8
-                            ))
-                        new_tensor.append(new_group)
-                    v = torch.tensor(new_tensor).permute(0,1,4,2,3)
-                
                 writer.add_video(k, v.permute(1,0,2,3,4), global_step=current_step, fps=15)
             for k, v in main_policy_loss_dict.items():
                 writer.add_scalar('policy/' + k, v, global_step=current_step)
@@ -287,11 +344,11 @@ def main(config):
                 timestep, rew, done, info = env.step(action.numpy())
                 if config['render_every'] > 0 and tot_episodes % config['render_every'] == 0:
                     env.render()
-                obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+                obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
                 
                 rew_tensor = torch.Tensor([rew]).to(device)
                 # Minigrid only: to simplify reward prediction, as the agent has no knowledge of time
-                if 'minigrid' in config['suite'] and rew_tensor > 0:
+                if wrappers.binarize_rewards(config['suite']) and rew_tensor > 0:
                     rew_tensor = torch.ones_like(rew_tensor)
                 #
                 done_tensor = torch.Tensor([done]).to(device)
@@ -307,6 +364,7 @@ def main(config):
 
                 current_step += 1  * action_repeat
                 cur_return += rew
+                episode_stats.step(info)
                 
                 if done:
                     tot_episodes += 1
@@ -317,6 +375,8 @@ def main(config):
                     writer.add_scalar('environment/free_energy', np.sum(episode['free_energy']), global_step=current_step)
                     for k in policy_dict:
                         writer.add_scalar('environment/' + k, policy_dict[k] , global_step=current_step)
+                    for k, v in episode_stats.end_episode().items():
+                        writer.add_scalar(k, v, global_step=current_step)
                     
                     # Record and/or eval
                     if config['record_every'] > 0 and tot_episodes % config['record_every'] == 0:
@@ -327,7 +387,7 @@ def main(config):
                     if config['render_every'] > 0 and tot_episodes % config['render_every'] == 0:
                         env.render()
                     
-                    obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid='minigrid' in config['suite'])
+                    obs = wrappers.get_scaled_obs(timestep, device=device, is_minigrid=wrappers.is_legacy_minigrid(config['suite']))
                     episode['obs'].append(obs.cpu())
 
                     prev_state = None
@@ -350,10 +410,14 @@ if __name__ == '__main__':
     parser.add_argument('--render-every', help='render agent', default=0, type=int)
     parser.add_argument('--record-every', help='record training episodes', default=100, type=int)
     parser.add_argument('--recon-every', help='log reconstructions as videos', default=0, type=int)
+    parser.add_argument('--preferred-obs', help='goal image (.png/.jpg/.pt/.npy) used as preferred observation by active inference', default=None)
     
     args = parser.parse_args()
-    configs = yaml.safe_load(
-      (pathlib.Path(sys.argv[0]).parent / 'configs.yaml').read_text())
+    configs_text = (pathlib.Path(__file__).resolve().parent / 'configs.yaml').read_text()
+    if hasattr(yaml, 'YAML'):  # ruamel.yaml >= 0.15 API (safe_load was removed in 0.18)
+        configs = yaml.YAML(typ='safe', pure=True).load(configs_text)
+    else:
+        configs = yaml.safe_load(configs_text)
     conf = dict()
     for k in ['base', *args.config]:
         conf = dict(conf, **configs[k])

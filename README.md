@@ -58,6 +58,52 @@ python main.py --suite dmc --task reacher_easy_13 --config dmc_small dmc_benchma
 ```
 
 
+### Exploration benchmarks
+
+Besides DMC and the original MiniGrid `empty` task, the code can be run on benchmarks where reaching the goal requires extensive exploration.
+These suites use `gymnasium`; install their dependencies with:
+
+```
+pip install -r requirements-exploration.txt
+```
+
+All of them produce 64x64 RGB observations and discrete (one-hot) actions, so every algorithm (`dreamer`, `contrastive_dreamer`, `actinf`, `contrastive_actinf`) can be used.
+
+| Suite | Example tasks (`--task`) | Config | Extra logs |
+|---|---|---|---|
+| `minigrid` | `DoorKey-8x8`, `DoorKey-16x16`, `MultiRoom-N4-S5`, `MultiRoom-N6`, `KeyCorridorS3R3`, `FourRooms`, `ObstructedMaze-1Dlhb` (or any full id such as `MiniGrid-DoorKey-8x8-v0`) | `minigrid_explore` | `exploration/visited_cells` |
+| `atari` | `montezuma_revenge`, `pitfall`, `private_eye`, `venture`, `gravitar`, `solaris`, `freeway` | `atari_explore` | |
+| `crafter` | `reward`, `noreward` | `crafter_explore` | `crafter/score`, achievement success rates |
+
+MiniGrid DoorKey with Contrastive Dreamer (reward-based):
+```
+python main.py --suite minigrid --task DoorKey-8x8 --config minigrid_explore --algo contrastive_dreamer --seed 34
+```
+
+MiniGrid MultiRoom with Contrastive Active Inference:
+```
+python main.py --suite minigrid --task MultiRoom-N4-S5 --config minigrid_explore --algo contrastive_actinf --seed 34
+```
+
+Montezuma's Revenge:
+```
+python main.py --suite atari --task montezuma_revenge --config atari_explore --algo contrastive_dreamer --seed 34
+```
+
+Crafter:
+```
+python main.py --suite crafter --task reward --config crafter_explore --algo contrastive_dreamer --seed 34
+```
+
+**Preferred observations for active inference** (`actinf`, `contrastive_actinf`).
+For MiniGrid tasks with a green goal tile (DoorKey, MultiRoom, FourRooms, ...) the preferred observation is generated automatically: it is the egocentric view of the agent standing on the goal.
+For other tasks (e.g. KeyCorridor, Atari, Crafter), pass a goal image with `--preferred-obs path/to/goal.png` (`.png`, `.jpg`, `.pt` or `.npy`, resized to 64x64).
+
+Notes:
+- In MiniGrid, `minigrid_obs: 'full'` in the config switches to a top-down view of the whole grid.
+- The `minigrid_explore`, `atari_explore` and `crafter_explore` configs store frames as uint8 and cap the buffer size in steps (`buffer_steps`) to bound memory usage.
+- Append the `debug` config for a quick smoke test, e.g. `--config minigrid_explore debug`.
+
 #### Paper Results
 
 <img src="./plots/multiplot_minigrid.png" width="500">

@@ -7,17 +7,42 @@ import torch.nn.functional as F
 
 
 class EpisodeStore:
-    def __init__(self, maxlen=int(450)):
+    """Episodic replay buffer.
+
+    maxlen: maximum number of episodes kept (FIFO).
+    max_steps: optional cap on the total number of stored transitions (useful for long-episode
+        benchmarks such as Atari); the oldest episodes are dropped first.
+    compress: store observations as uint8 (obs are assumed to be scaled as x / 255 - 0.5),
+        which reduces memory by 4x. Decompressed on sampling.
+    """
+    def __init__(self, maxlen=int(450), max_steps=None, compress=False):
         self.episodes = deque(maxlen=maxlen)
         self.n_episodes = 0
         self.maxlen = maxlen
+        self.max_steps = int(max_steps) if max_steps else None
+        self.compress = compress
+        self.n_steps = 0
 
     def add(self, obs, act, rew, free_energy, done):
+        if self.compress:
+            obs = np.clip(np.round((np.asarray(obs) + 0.5) * 255), 0, 255).astype(np.uint8)
+        if len(self.episodes) == self.maxlen:
+            self.n_steps -= len(self.episodes[0])
         self.episodes.append(Episode(obs, act, rew, free_energy, done))
-        self.n_episodes = min(self.n_episodes + 1, self.maxlen)
+        self.n_steps += len(self.episodes[-1])
+        if self.max_steps is not None:
+            while len(self.episodes) > 1 and self.n_steps > self.max_steps:
+                self.n_steps -= len(self.episodes.popleft())
+        self.n_episodes = len(self.episodes)
 
     def sample_paths(self, n_paths, path_length, device='cuda' if torch.cuda.is_available() else 'cpu', balance_ends=True):
-        episode_indexes = np.random.randint(0, self.n_episodes, n_paths)
+        # Episodes shorter than path_length cannot provide a full path (e.g. a MiniGrid goal reached
+        # in a few steps): sample only among long enough episodes, if any.
+        lengths = np.array([len(ep) for ep in self.episodes])
+        valid = np.nonzero(lengths >= path_length)[0]
+        if len(valid) == 0:
+            raise ValueError(f'No stored episode has at least {path_length} steps: reduce n_steps.')
+        episode_indexes = valid[np.random.randint(0, len(valid), n_paths)]
         
         if balance_ends:
             path_indexes = [np.random.randint(0, len(self.episodes[ei]) + 1) for ei in episode_indexes]
@@ -30,7 +55,12 @@ class EpisodeStore:
         path_rew = [self.episodes[ei].rew[pi:pi+path_length] for ei, pi in zip(episode_indexes, path_indexes)]
         path_done = [self.episodes[ei].done[pi:pi+path_length] for ei, pi in zip(episode_indexes, path_indexes)]
 
-        return torch.Tensor(np.stack(path_obs, axis=1)).to(device), torch.Tensor(np.stack(path_act, axis=1)).to(device), torch.Tensor(np.stack(path_rew, axis=1)).to(device), torch.Tensor(np.stack(path_done, axis=1)).to(device)
+        path_obs = np.stack(path_obs, axis=1)
+        if self.compress:
+            path_obs = torch.from_numpy(path_obs).to(device).float() / 255 - 0.5
+        else:
+            path_obs = torch.Tensor(path_obs).to(device)
+        return path_obs, torch.Tensor(np.stack(path_act, axis=1)).to(device), torch.Tensor(np.stack(path_rew, axis=1)).to(device), torch.Tensor(np.stack(path_done, axis=1)).to(device)
 
 class Episode:
     def __init__(self, obs, act, rew, free_energy, done):
